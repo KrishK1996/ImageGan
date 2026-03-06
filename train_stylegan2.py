@@ -25,10 +25,10 @@ warnings.filterwarnings('ignore')
 # ============================================================================
 
 class Config:
-    # Paths
-    dataset_path = "/content/drive/MyDrive/WikiArt"
-    output_dir = "/content/drive/MyDrive/StyleGAN2_Output"
-    checkpoint_dir = "/content/drive/MyDrive/StyleGAN2_Checkpoints"
+    # Paths (Updated for Kaggle Structure)
+    dataset_path = "/kaggle/input/wikiart"  # Ensure your Kaggle dataset name matches
+    output_dir = "/kaggle/working/StyleGAN2_Output"
+    checkpoint_dir = "/kaggle/working/StyleGAN2_Checkpoints"
     
     # Training
     image_size = 128
@@ -44,7 +44,7 @@ class Config:
     num_channels = 3
     
     # Stability
-    r1_gamma = 10.0
+    r1_gamma = 2.0  # Proper R1 gamma for 128x128 mode
     lazy_reg_interval = 16
     ema_beta = 0.999
     
@@ -174,12 +174,37 @@ class AdaIN(nn.Module):
         return gamma * self.norm(x) + beta
 
 
+class Blur(nn.Module):
+    """Low-pass filter for antialiasing"""
+    def __init__(self, channels):
+        super().__init__()
+        f = torch.tensor([1, 2, 1], dtype=torch.float32)
+        kernel = f.unsqueeze(0) * f.unsqueeze(1)
+        kernel = kernel / kernel.sum()
+        kernel = kernel.view(1, 1, 3, 3).repeat(channels, 1, 1, 1)
+        self.register_buffer('kernel', kernel)
+        self.channels = channels
+
+    def forward(self, x):
+        return nn.functional.conv2d(x, self.kernel, padding=1, groups=self.channels)
+
+
+class PixelNorm(nn.Module):
+    """Normalizes the latent space Z"""
+    def __init__(self, epsilon=1e-8):
+        super().__init__()
+        self.epsilon = epsilon
+
+    def forward(self, x):
+        return x * torch.rsqrt(torch.mean(x ** 2, dim=1, keepdim=True) + self.epsilon)
+
+
 class MappingNetwork(nn.Module):
     """Maps latent z to intermediate latent w"""
     
     def __init__(self, latent_dim=512, num_layers=8):
         super().__init__()
-        layers = []
+        layers = [PixelNorm()]
         for _ in range(num_layers):
             layers.extend([
                 EqualizedLinear(latent_dim, latent_dim),
@@ -225,21 +250,20 @@ class Generator(nn.Module):
         super().__init__()
 
         self.mapping = MappingNetwork(latent_dim)
-
         self.log_size = int(np.log2(image_size))
-
-        # Correct number of upsampling steps
-        # 4 → 8 → 16 → 32 → 64 → 128
         self.num_layers = self.log_size - 2
 
         self.constant = nn.Parameter(torch.randn(1, 512, 4, 4))
 
         self.blocks = nn.ModuleList()
+        self.blurs = nn.ModuleList()
         in_channels = 512
 
         for i in range(self.num_layers):
-            out_channels = max(64, 512 // (2 ** i))
+            current_size = 4 * (2 ** (i + 1))
+            out_channels = min(512, int(8192 / current_size))
             self.blocks.append(SynthesisBlock(in_channels, out_channels, latent_dim))
+            self.blurs.append(Blur(in_channels))
             in_channels = out_channels
 
         self.to_rgb = EqualizedConv2d(in_channels, channels, 1)
@@ -247,13 +271,12 @@ class Generator(nn.Module):
 
     def forward(self, z):
         batch_size = z.size(0)
-
         w = self.mapping(z)
+        x = self.constant.expand(batch_size, -1, -1, -1)
 
-        x = self.constant.repeat(batch_size, 1, 1, 1)
-
-        for block in self.blocks:
+        for block, blur in zip(self.blocks, self.blurs):
             x = nn.functional.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False)
+            x = blur(x)
             x = block(x, w)
 
         x = self.to_rgb(x)
@@ -265,29 +288,28 @@ class Discriminator(nn.Module):
 
     def __init__(self, image_size=128, channels=3):
         super().__init__()
-
         self.log_size = int(np.log2(image_size))
-
-        self.from_rgb = EqualizedConv2d(channels, 64, 1)
+        
+        in_channels = min(512, int(8192 / image_size))
+        self.from_rgb = EqualizedConv2d(channels, in_channels, 1)
 
         layers = []
-        in_channels = 64
+        current_size = image_size
 
         # Downsample until reaching 4×4 feature map
         for i in range(self.log_size - 2):
-            out_channels = min(512, 64 * (2 ** (i + 1)))
+            out_channels = min(512, int(8192 / (current_size // 2)))
 
             layers.extend([
-                EqualizedConv2d(in_channels, out_channels, 3, padding=1),
+                EqualizedConv2d(in_channels, in_channels, 3, padding=1),
                 nn.LeakyReLU(0.2),
-
-                EqualizedConv2d(out_channels, out_channels, 3, padding=1),
-                nn.LeakyReLU(0.2),
-
-                nn.AvgPool2d(2)
+                Blur(in_channels),
+                EqualizedConv2d(in_channels, out_channels, 3, padding=1, stride=2),
+                nn.LeakyReLU(0.2)
             ])
 
             in_channels = out_channels
+            current_size = current_size // 2
 
         self.conv_blocks = nn.Sequential(*layers)
 
@@ -370,13 +392,20 @@ class EMA:
                 param.data = self.backup[name]
 
 
+def get_model_state(model):
+    """Handle saving state dict with optional DataParallel"""
+    if isinstance(model, nn.DataParallel):
+        return model.module.state_dict()
+    return model.state_dict()
+
+
 def save_checkpoint(epoch, generator, discriminator, g_optimizer, d_optimizer, 
                     g_ema, losses, config):
     """Save training checkpoint"""
     checkpoint = {
         'epoch': epoch,
-        'generator': generator.state_dict(),
-        'discriminator': discriminator.state_dict(),
+        'generator': get_model_state(generator),
+        'discriminator': get_model_state(discriminator),
         'g_optimizer': g_optimizer.state_dict(),
         'd_optimizer': d_optimizer.state_dict(),
         'g_ema_shadow': g_ema.shadow,
@@ -393,8 +422,16 @@ def load_checkpoint(path, generator, discriminator, g_optimizer, d_optimizer, g_
     """Load training checkpoint"""
     checkpoint = torch.load(path)
     
-    generator.load_state_dict(checkpoint['generator'])
-    discriminator.load_state_dict(checkpoint['discriminator'])
+    if isinstance(generator, nn.DataParallel):
+        generator.module.load_state_dict(checkpoint['generator'])
+    else:
+        generator.load_state_dict(checkpoint['generator'])
+        
+    if isinstance(discriminator, nn.DataParallel):
+        discriminator.module.load_state_dict(checkpoint['discriminator'])
+    else:
+        discriminator.load_state_dict(checkpoint['discriminator'])
+        
     g_optimizer.load_state_dict(checkpoint['g_optimizer'])
     d_optimizer.load_state_dict(checkpoint['d_optimizer'])
     g_ema.shadow = checkpoint['g_ema_shadow']
@@ -422,7 +459,7 @@ def train():
         dataset,
         batch_size=config.batch_size,
         shuffle=True,
-        num_workers=2,
+        num_workers=4,
         pin_memory=True,
         drop_last=True
     )
@@ -437,6 +474,12 @@ def train():
         image_size=config.image_size,
         channels=config.num_channels
     ).to(device)
+
+    # Wrap in DataParallel if multiple GPUs are available (e.g. Kaggle T4x2)
+    if torch.cuda.device_count() > 1:
+        print(f"Using {torch.cuda.device_count()} GPUs for parallel processing!")
+        generator = nn.DataParallel(generator)
+        discriminator = nn.DataParallel(discriminator)
     
     print(f"Generator parameters: {sum(p.numel() for p in generator.parameters()):,}")
     print(f"Discriminator parameters: {sum(p.numel() for p in discriminator.parameters()):,}")
@@ -501,7 +544,12 @@ def train():
             
             r1_loss = 0
             if global_step % config.lazy_reg_interval == 0:
-                r1_penalty = r1_regularization(real_pred, real_imgs)
+                # Compute R1 in FP32 to prevent NaN scaling issues in Mixed Precision
+                real_imgs.requires_grad = True
+                with autocast(enabled=False):
+                    real_pred_fp32 = discriminator(real_imgs.float())
+                    r1_penalty = r1_regularization(real_pred_fp32, real_imgs.float())
+                
                 r1_loss = config.r1_gamma / 2 * r1_penalty * config.lazy_reg_interval
                 
                 if config.use_amp:
