@@ -1,0 +1,31 @@
+# StyleGAN2 Art Generation - Python Dependencies
+
+# Core Deep Learning
+torch>=2.0.0
+torchvision>=0.15.0
+torchaudio>=2.0.0
+
+# Numerical Computing
+numpy>=1.24.0
+scipy>=1.10.0
+
+# Image Processing
+pillow>=9.5.0
+
+# Progress Bars & Visualization
+tqdm>=4.65.0
+matplotlib>=3.7.0
+
+# Optional: For FID Score Calculation
+pytorch-fid>=0.3.0
+
+# Optional: For Enhanced Visualization
+seaborn>=0.12.0
+
+# Optional: For Jupyter Notebooks
+jupyter>=1.0.0
+ipykernel>=6.22.0
+ipywidgets>=8.0.0
+
+# Note: Google Colab comes with most of these pre-installed
+# Only install if running locally
