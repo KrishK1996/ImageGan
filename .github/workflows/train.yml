@@ -1,0 +1,80 @@
+name: Train
+# Trains on free GitHub runners and commits the model and results to main.
+# Start it from the Actions tab, or by pushing to the "training" branch.
+# A job may last 6 hours at most, so training is split into two stages.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Training minutes per stage (max 290)
+        default: '290'
+  push:
+    branches: [training]
+permissions:
+  contents: write
+concurrency: training
+env:
+  MINUTES: ${{ inputs.minutes || '290' }}
+  MODEL: --image-size 64 --latent-dim 128 --channel-base 2048 --channel-max 256 --batch-size 16
+jobs:
+  stage-1:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.12'}
+      - run: pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -q -r requirements.txt
+      - run: python prepare_data.py --genre landscape --image-size 64 --out data/landscapes
+      - name: Rehearse the whole pipeline in miniature
+        run: |
+          python train_stylegan2.py --data data/landscapes $MODEL --max-minutes 1 \
+            --output-dir /tmp/out --checkpoint-dir /tmp/ckpt
+          mkdir /tmp/real && ls data/landscapes | head -500 | xargs -I{} cp data/landscapes/{} /tmp/real/
+          python evaluate.py --checkpoint /tmp/ckpt/generator_ema.pt --real /tmp/real \
+            --fid-images 500 --out /tmp/results
+          git push --dry-run origin HEAD:refs/heads/permission-check
+          echo "::notice title=Rehearsal passed::$(tr -d '\n' < /tmp/results/metrics.json)"
+      - name: Train
+        run: |
+          python train_stylegan2.py --data data/landscapes $MODEL --num-epochs 10000 \
+            --max-minutes "$MINUTES" --save-interval 2 --checkpoint-interval 2
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: stage-1
+          path: |
+            checkpoints/
+            outputs/
+          retention-days: 30
+      - name: Evaluate and publish
+        run: bash .github/publish_results.sh
+  stage-2:
+    needs: stage-1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.12'}
+      - run: pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -q -r requirements.txt
+      - run: python prepare_data.py --genre landscape --image-size 64 --out data/landscapes
+      - uses: actions/download-artifact@v5
+        with: {name: stage-1}
+      - name: Train
+        run: |
+          python train_stylegan2.py --data data/landscapes $MODEL --num-epochs 10000 \
+            --max-minutes "$MINUTES" --save-interval 2 --checkpoint-interval 2 \
+            --resume-from checkpoints/latest.pt
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: stage-2
+          path: |
+            checkpoints/
+            outputs/
+          retention-days: 30
+      - name: Evaluate and publish
+        run: bash .github/publish_results.sh

@@ -30,6 +30,31 @@ def compute_fid(gen, real_dir, num_images, batch_size=50):
             [str(real_dir), tmp], batch_size, gen.device, 2048, num_workers=2))
 
 
+def write_summary(out, metrics):
+    """Write results/README.md from the measured numbers"""
+    log_path = out / 'training_log.json'
+    log = json.loads(log_path.read_text()) if log_path.exists() else {}
+    size = log.get('config', {}).get('image_size', '?')
+    rows = [('Resolution', f'{size}x{size}'),
+            ('Training images', f"{log.get('dataset_size', 0):,}"),
+            ('Epochs', log.get('epochs', '?')),
+            ('Images shown to the model', f"{log.get('images_seen', 0):,}"),
+            ('FID (lower is better)', metrics.get('fid', 'not measured')),
+            ('Generation speed', f"{metrics['images_per_second']} images/s on {metrics['device']}")]
+    lines = ['# Results', '', 'Written automatically by `evaluate.py` after training.', '',
+             '| Measure | Value |', '|---|---|', *(f'| {k} | {v} |' for k, v in rows), '']
+    if 'fid' in metrics:
+        lines += [f"FID compares {metrics['fid_generated_images']:,} generated images (no truncation) "
+                  f"with all {metrics['fid_real_images']:,} training images.", '']
+    for title, name in [('Samples (truncation 0.8)', 'samples_truncation_0.8.png'),
+                        ('Samples (no truncation)', 'samples.png'),
+                        ('Moving between random latents', 'interpolations.png'),
+                        ('Training losses', 'training_losses.png')]:
+        if (out / name).exists():
+            lines += [f'## {title}', '', f'![{title}]({name})', '']
+    (out / 'README.md').write_text('\n'.join(lines))
+
+
 def main():
     parser = argparse.ArgumentParser(description='Evaluate a trained generator')
     parser.add_argument('--checkpoint', default='models/generator_ema.pt')
@@ -54,6 +79,7 @@ def main():
         metrics['fid_generated_images'] = args.fid_images
         metrics['fid_real_images'] = sum(1 for _ in args.real.glob('*.png'))
     (args.out / 'metrics.json').write_text(json.dumps(metrics, indent=2) + '\n')
+    write_summary(args.out, metrics)
     print(metrics)
 
 

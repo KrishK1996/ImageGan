@@ -367,7 +367,7 @@ class Discriminator(nn.Module):
         x = nn.functional.leaky_relu(x, 0.2)
 
         # Flatten
-        x = x.view(x.size(0), -1)
+        x = x.flatten(1)
 
         return self.final_linear(x)
 
@@ -565,6 +565,7 @@ def train(config):
             g_optimizer, d_optimizer, g_ema, device
         )
         print(f"Resumed from epoch {start_epoch}")
+        torch.manual_seed(config.seed + start_epoch)  # do not replay the first run's noise
 
     # Own random stream, so the preview grid uses the same latents after a resume
     fixed_z = torch.randn(
