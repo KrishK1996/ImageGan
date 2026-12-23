@@ -1,3 +1,5 @@
+> **Early planning notes, kept for reference.** Quality levels, FID scores, timings and example experiments below are estimates written before training, not measured results. Commands may be out of date. See the [main README](../../README.md) for the current steps and real results.
+
 # StyleGAN2 Hyperparameter Tuning Guide
 
 Comprehensive guide to understanding and optimizing hyperparameters for your specific use case.

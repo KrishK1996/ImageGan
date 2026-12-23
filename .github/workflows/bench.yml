@@ -13,12 +13,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: {python-version: '3.12'}
       - run: pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -q -r requirements.txt
-      - run: python prepare_data.py --max-shards 1
+      - run: |
+          for try in 1 2 3; do
+            python prepare_data.py --max-shards 1 > data.log 2>&1 && ok=1 && break
+            echo "::error title=data try $try::$(tail -c 1500 data.log | tr '\n' '|')"
+            sleep 20
+          done
+          tail -3 data.log; test -n "$ok"
       - name: Train briefly at two model sizes
         run: |
           for base in 2048 4096; do
