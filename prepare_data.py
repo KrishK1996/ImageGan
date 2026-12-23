@@ -55,6 +55,9 @@ def main():
                     row += 1
                     if item['genre'] != genre_id:
                         continue
+                    if not item['image'] or not item['image']['bytes']:
+                        skipped += 1  # a few rows have no picture
+                        continue
                     try:
                         image = to_square(item['image']['bytes'], args.image_size)
                     except OSError:
@@ -64,7 +67,7 @@ def main():
                     saved += 1
             table.close()
         print(f'{shard_no + 1}/{len(shards)} files done, {saved} images saved', flush=True)
-    print(f'Finished: {saved} {args.genre} images in {args.out} ({skipped} unreadable)')
+    print(f'Finished: {saved} {args.genre} images in {args.out} ({skipped} missing or unreadable)')
 
 
 if __name__ == '__main__':
