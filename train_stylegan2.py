@@ -1,65 +1,79 @@
 """
-StyleGAN2-ADA Training Script for WikiArt Dataset
-Optimized for Google Colab T4 GPU with stability features
+Style-based GAN training script (WikiArt).
+
+The generator follows StyleGAN (mapping network, learned constant, AdaIN,
+per-layer noise); the discriminator uses the StyleGAN2 training recipe
+(non-saturating loss, lazy R1, minibatch stddev, equalized learning rate).
+
+Runs on a GPU, or on a CPU with smaller settings:
+    python train_stylegan2.py --data data/landscapes --image-size 64 \\
+        --channel-base 2048 --channel-max 256 --latent-dim 128
 """
 
+import argparse
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Optional
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
-from torchvision.utils import save_image, make_grid
-import numpy as np
-from PIL import Image
-import os
-from pathlib import Path
-import json
-from tqdm import tqdm
-import matplotlib.pyplot as plt
-from torch.cuda.amp import autocast, GradScaler
-import warnings
-warnings.filterwarnings('ignore')
+from torchvision.utils import make_grid, save_image
 
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
 
+@dataclass
 class Config:
-    # Paths (Updated for Kaggle Structure)
-    dataset_path = "/kaggle/input/wikiart"  # Ensure your Kaggle dataset name matches
-    output_dir = "/kaggle/working/StyleGAN2_Output"
-    checkpoint_dir = "/kaggle/working/StyleGAN2_Checkpoints"
-    
-    # Training
-    image_size = 128
-    batch_size = 16
-    num_epochs = 100
-    lr_g = 0.002
-    lr_d = 0.002
-    beta1 = 0.0
-    beta2 = 0.99
-    
-    # Model
-    latent_dim = 512
-    num_channels = 3
-    
-    # Stability
-    r1_gamma = 2.0  # Proper R1 gamma for 128x128 mode
-    lazy_reg_interval = 16
-    ema_beta = 0.999
-    
-    # Logging
-    save_interval = 4
-    checkpoint_interval = 4
-    num_save_images = 64
-    
-    # Mixed precision
-    use_amp = True
-    
-    # Resume
-    resume_from = None
+    # Paths
+    data: str = "/kaggle/input/wikiart"
+    output_dir: str = "outputs"
+    checkpoint_dir: str = "checkpoints"
 
-config = Config()
+    # Training
+    image_size: int = 128
+    batch_size: int = 16
+    num_epochs: int = 100
+    max_minutes: float = 0.0  # stop cleanly after this long (0 = no limit)
+    lr_g: float = 0.002
+    lr_d: float = 0.002
+    beta1: float = 0.0
+    beta2: float = 0.99
+    num_workers: int = 2
+    seed: int = 42
+
+    # Model: channels at a resolution = min(channel_max, channel_base / resolution)
+    latent_dim: int = 512
+    num_channels: int = 3
+    channel_base: int = 8192
+    channel_max: int = 512
+
+    # Stability
+    r1_gamma: float = 2.0
+    lazy_reg_interval: int = 16
+    ema_beta: float = 0.999
+
+    # Logging
+    save_interval: int = 4
+    checkpoint_interval: int = 4
+    num_save_images: int = 64
+
+    # Mixed precision (only used on CUDA)
+    use_amp: bool = True
+
+    # Resume
+    resume_from: Optional[str] = None
 
 
 # ============================================================================
@@ -73,11 +87,12 @@ class WikiArtDataset(Dataset):
         self.root_dir = Path(root_dir)
         self.transform = transform
         
-        self.image_paths = []
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.JPEG', '.JPG', '.PNG'}
+        valid_extensions = {'.jpg', '.jpeg', '.png'}
         
-        for ext in valid_extensions:
-            self.image_paths.extend(list(self.root_dir.rglob(f'*{ext}')))
+        # Compare lower-cased suffixes so nothing is counted twice on Windows
+        self.image_paths = sorted(
+            p for p in self.root_dir.rglob('*') if p.suffix.lower() in valid_extensions
+        )
         
         print(f"Found {len(self.image_paths)} images in WikiArt dataset")
         
@@ -103,7 +118,8 @@ class WikiArtDataset(Dataset):
 def get_transforms(image_size):
     """Data augmentation and preprocessing pipeline"""
     return transforms.Compose([
-        transforms.Resize((image_size, image_size)),
+        transforms.Resize(image_size),
+        transforms.CenterCrop(image_size),
         transforms.RandomHorizontalFlip(p=0.5),
         transforms.ToTensor(),
         transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
@@ -111,7 +127,7 @@ def get_transforms(image_size):
 
 
 # ============================================================================
-# STYLEGAN2 ARCHITECTURE
+# ARCHITECTURE
 # ============================================================================
 
 class EqualizedLinear(nn.Module):
@@ -148,7 +164,7 @@ class EqualizedConv2d(nn.Module):
 
 
 class NoiseInjection(nn.Module):
-    """Add noise to feature maps (StyleGAN2)"""
+    """Add learned-strength noise to feature maps"""
     
     def __init__(self, channels):
         super().__init__()
@@ -167,6 +183,8 @@ class AdaIN(nn.Module):
         super().__init__()
         self.norm = nn.InstanceNorm2d(channels)
         self.style = EqualizedLinear(latent_dim, channels * 2)
+        # Start at scale 1, shift 0 so features are not zeroed out at init
+        self.style.bias.data[:channels] = 1.0
     
     def forward(self, x, w):
         style = self.style(w).unsqueeze(2).unsqueeze(3)
@@ -217,7 +235,7 @@ class MappingNetwork(nn.Module):
 
 
 class SynthesisBlock(nn.Module):
-    """StyleGAN2 Synthesis Block"""
+    """Two convolutions, each with noise and AdaIN style modulation"""
     
     def __init__(self, in_channels, out_channels, latent_dim):
         super().__init__()
@@ -244,24 +262,26 @@ class SynthesisBlock(nn.Module):
 
 
 class Generator(nn.Module):
-    """StyleGAN2-like Generator (Fixed Output Resolution)"""
+    """Style-based generator (fixed output resolution)"""
 
-    def __init__(self, latent_dim=512, image_size=128, channels=3):
+    def __init__(self, latent_dim=512, image_size=128, channels=3,
+                 channel_base=8192, channel_max=512):
         super().__init__()
 
+        self.latent_dim = latent_dim
         self.mapping = MappingNetwork(latent_dim)
         self.log_size = int(np.log2(image_size))
         self.num_layers = self.log_size - 2
 
-        self.constant = nn.Parameter(torch.randn(1, 512, 4, 4))
+        self.constant = nn.Parameter(torch.randn(1, channel_max, 4, 4))
 
         self.blocks = nn.ModuleList()
         self.blurs = nn.ModuleList()
-        in_channels = 512
+        in_channels = channel_max
 
         for i in range(self.num_layers):
             current_size = 4 * (2 ** (i + 1))
-            out_channels = min(512, int(8192 / current_size))
+            out_channels = min(channel_max, channel_base // current_size)
             self.blocks.append(SynthesisBlock(in_channels, out_channels, latent_dim))
             self.blurs.append(Blur(in_channels))
             in_channels = out_channels
@@ -269,9 +289,18 @@ class Generator(nn.Module):
         self.to_rgb = EqualizedConv2d(in_channels, channels, 1)
         self.tanh = nn.Tanh()
 
-    def forward(self, z):
+    @torch.no_grad()
+    def mean_w(self, num_samples=4096):
+        """Average latent, used by the truncation trick"""
+        p = self.constant
+        z = torch.randn(num_samples, self.latent_dim, device=p.device, dtype=p.dtype)
+        return self.mapping(z).mean(0, keepdim=True)
+
+    def forward(self, z, truncation=1.0, w_mean=None):
         batch_size = z.size(0)
         w = self.mapping(z)
+        if w_mean is not None:
+            w = w_mean + truncation * (w - w_mean)
         x = self.constant.expand(batch_size, -1, -1, -1)
 
         for block, blur in zip(self.blocks, self.blurs):
@@ -284,13 +313,13 @@ class Generator(nn.Module):
 
 
 class Discriminator(nn.Module):
-    """StyleGAN2-like Discriminator with Dynamic Final Layer"""
+    """Convolutional discriminator with minibatch stddev"""
 
-    def __init__(self, image_size=128, channels=3):
+    def __init__(self, image_size=128, channels=3, channel_base=8192, channel_max=512):
         super().__init__()
         self.log_size = int(np.log2(image_size))
         
-        in_channels = min(512, int(8192 / image_size))
+        in_channels = min(channel_max, channel_base // image_size)
         self.from_rgb = EqualizedConv2d(channels, in_channels, 1)
 
         layers = []
@@ -298,7 +327,7 @@ class Discriminator(nn.Module):
 
         # Downsample until reaching 4×4 feature map
         for i in range(self.log_size - 2):
-            out_channels = min(512, int(8192 / (current_size // 2)))
+            out_channels = min(channel_max, channel_base // (current_size // 2))
 
             layers.extend([
                 EqualizedConv2d(in_channels, in_channels, 3, padding=1),
@@ -316,8 +345,9 @@ class Discriminator(nn.Module):
         # Final conv after minibatch stddev
         self.final_conv = EqualizedConv2d(in_channels + 1, in_channels, 3, padding=1)
 
-        # Dynamic final linear (avoids shape mismatch forever)
-        self.final_linear = None
+        # The feature map is always 4x4 here. This layer must exist before the
+        # optimizer is built, otherwise it is never trained.
+        self.final_linear = EqualizedLinear(in_channels * 4 * 4, 1)
 
     def minibatch_stddev(self, x):
         batch_size, _, height, width = x.shape
@@ -338,10 +368,6 @@ class Discriminator(nn.Module):
 
         # Flatten
         x = x.view(x.size(0), -1)
-
-        # Create Linear once dynamically
-        if self.final_linear is None:
-            self.final_linear = EqualizedLinear(x.shape[1], 1).to(x.device)
 
         return self.final_linear(x)
 
@@ -392,252 +418,270 @@ class EMA:
                 param.data = self.backup[name]
 
 
-def get_model_state(model):
-    """Handle saving state dict with optional DataParallel"""
-    if isinstance(model, nn.DataParallel):
-        return model.module.state_dict()
-    return model.state_dict()
+def unwrap(model):
+    """Return the underlying model when wrapped in DataParallel"""
+    return model.module if isinstance(model, nn.DataParallel) else model
 
 
-def save_checkpoint(epoch, generator, discriminator, g_optimizer, d_optimizer, 
-                    g_ema, losses, config):
-    """Save training checkpoint"""
-    checkpoint = {
+def build_generator(cfg):
+    """Build a generator from a config dict"""
+    return Generator(
+        latent_dim=cfg['latent_dim'],
+        image_size=cfg['image_size'],
+        channels=cfg['num_channels'],
+        channel_base=cfg['channel_base'],
+        channel_max=cfg['channel_max'],
+    )
+
+
+def build_discriminator(cfg):
+    """Build a discriminator from a config dict"""
+    return Discriminator(
+        image_size=cfg['image_size'],
+        channels=cfg['num_channels'],
+        channel_base=cfg['channel_base'],
+        channel_max=cfg['channel_max'],
+    )
+
+
+def save_checkpoint(path, epoch, images_seen, generator, discriminator,
+                    g_optimizer, d_optimizer, g_ema, losses, config):
+    """Save everything needed to resume training"""
+    torch.save({
         'epoch': epoch,
-        'generator': get_model_state(generator),
-        'discriminator': get_model_state(discriminator),
+        'images_seen': images_seen,
+        'generator': unwrap(generator).state_dict(),
+        'discriminator': unwrap(discriminator).state_dict(),
         'g_optimizer': g_optimizer.state_dict(),
         'd_optimizer': d_optimizer.state_dict(),
         'g_ema_shadow': g_ema.shadow,
         'losses': losses,
-        'config': vars(config)
-    }
-    
-    path = os.path.join(config.checkpoint_dir, f'checkpoint_epoch_{epoch}.pt')
-    torch.save(checkpoint, path)
-    print(f"Checkpoint saved: {path}")
+        'config': asdict(config),
+    }, path)
+    print(f"Checkpoint saved: {path}", flush=True)
 
 
-def load_checkpoint(path, generator, discriminator, g_optimizer, d_optimizer, g_ema):
-    """Load training checkpoint"""
-    checkpoint = torch.load(path)
-    
-    if isinstance(generator, nn.DataParallel):
-        generator.module.load_state_dict(checkpoint['generator'])
-    else:
-        generator.load_state_dict(checkpoint['generator'])
-        
-    if isinstance(discriminator, nn.DataParallel):
-        discriminator.module.load_state_dict(checkpoint['discriminator'])
-    else:
-        discriminator.load_state_dict(checkpoint['discriminator'])
-        
-    g_optimizer.load_state_dict(checkpoint['g_optimizer'])
-    d_optimizer.load_state_dict(checkpoint['d_optimizer'])
-    g_ema.shadow = checkpoint['g_ema_shadow']
-    
-    return checkpoint['epoch'], checkpoint['losses']
+def load_checkpoint(path, generator, discriminator, g_optimizer, d_optimizer, g_ema, device):
+    """Restore a training checkpoint"""
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    unwrap(generator).load_state_dict(ckpt['generator'])
+    unwrap(discriminator).load_state_dict(ckpt['discriminator'])
+    g_optimizer.load_state_dict(ckpt['g_optimizer'])
+    d_optimizer.load_state_dict(ckpt['d_optimizer'])
+    g_ema.shadow = ckpt['g_ema_shadow']
+    return ckpt['epoch'], ckpt['images_seen'], ckpt['losses']
+
+
+def export_generator(path, generator, g_ema, epoch, images_seen, config):
+    """Save only the EMA generator, in half precision, for inference"""
+    state = dict(unwrap(generator).state_dict())
+    state.update(g_ema.shadow)
+    torch.save({
+        'epoch': epoch,
+        'images_seen': images_seen,
+        'generator': {k: v.detach().cpu().half() for k, v in state.items()},
+        'config': asdict(config),
+    }, path)
+    print(f"Generator exported: {path}", flush=True)
+
+
+def load_generator(path, device='cpu'):
+    """Load a generator from an exported file or a full training checkpoint"""
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    generator = build_generator(ckpt['config'])
+    state = dict(ckpt['generator'])
+    state.update(ckpt.get('g_ema_shadow', {}))
+    generator.load_state_dict(state)
+    return generator.to(device).float().eval(), ckpt
+
+
+def plot_losses(losses, path):
+    """Plot the per-epoch average losses"""
+    epochs = range(1, len(losses['d_loss']) + 1)
+    plt.figure(figsize=(9, 4.5))
+    plt.plot(epochs, losses['d_loss'], label='Discriminator')
+    plt.plot(epochs, losses['g_loss'], label='Generator')
+    plt.xlabel('Epoch')
+    plt.ylabel('Average loss')
+    plt.title('Training losses')
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(path, dpi=120)
+    plt.close()
 
 
 # ============================================================================
 # TRAINING LOOP
 # ============================================================================
 
-def train():
+def train(config):
+    started = time.time()
+    torch.manual_seed(config.seed)
+    np.random.seed(config.seed)
     os.makedirs(config.output_dir, exist_ok=True)
     os.makedirs(config.checkpoint_dir, exist_ok=True)
-    
+
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    use_amp = config.use_amp and device.type == 'cuda'
     print(f"Using device: {device}")
-    
-    dataset = WikiArtDataset(
-        config.dataset_path,
-        transform=get_transforms(config.image_size)
-    )
-    
+
+    dataset = WikiArtDataset(config.data, transform=get_transforms(config.image_size))
     dataloader = DataLoader(
         dataset,
         batch_size=config.batch_size,
         shuffle=True,
-        num_workers=4,
-        pin_memory=True,
-        drop_last=True
+        num_workers=config.num_workers,
+        pin_memory=device.type == 'cuda',
+        persistent_workers=config.num_workers > 0,
+        drop_last=True,
     )
-    
-    generator = Generator(
-        latent_dim=config.latent_dim,
-        image_size=config.image_size,
-        channels=config.num_channels
-    ).to(device)
-    
-    discriminator = Discriminator(
-        image_size=config.image_size,
-        channels=config.num_channels
-    ).to(device)
+    if len(dataloader) == 0:
+        raise ValueError("Dataset is smaller than one batch")
 
-    # Wrap in DataParallel if multiple GPUs are available (e.g. Kaggle T4x2)
-    if torch.cuda.device_count() > 1:
-        print(f"Using {torch.cuda.device_count()} GPUs for parallel processing!")
-        generator = nn.DataParallel(generator)
-        discriminator = nn.DataParallel(discriminator)
-    
+    generator = build_generator(asdict(config)).to(device)
+    discriminator = build_discriminator(asdict(config)).to(device)
     print(f"Generator parameters: {sum(p.numel() for p in generator.parameters()):,}")
     print(f"Discriminator parameters: {sum(p.numel() for p in discriminator.parameters()):,}")
-    
-    g_optimizer = optim.Adam(generator.parameters(), lr=config.lr_g, betas=(config.beta1, config.beta2))
-    d_optimizer = optim.Adam(discriminator.parameters(), lr=config.lr_d, betas=(config.beta1, config.beta2))
-    
+
+    # EMA tracks the unwrapped model so its keys never get a "module." prefix
     g_ema = EMA(generator, beta=config.ema_beta)
-    
-    scaler_g = GradScaler() if config.use_amp else None
-    scaler_d = GradScaler() if config.use_amp else None
-    
-    losses = {'d_loss': [], 'g_loss': [], 'd_real': [], 'd_fake': [], 'r1': []}
-    start_epoch = 0
-    
-    if config.resume_from and os.path.exists(config.resume_from):
-        start_epoch, losses = load_checkpoint(
+    if torch.cuda.device_count() > 1:
+        print(f"Using {torch.cuda.device_count()} GPUs")
+        generator = nn.DataParallel(generator)
+        discriminator = nn.DataParallel(discriminator)
+
+    betas = (config.beta1, config.beta2)
+    g_optimizer = optim.Adam(generator.parameters(), lr=config.lr_g, betas=betas)
+    d_optimizer = optim.Adam(discriminator.parameters(), lr=config.lr_d, betas=betas)
+    scaler_g = torch.amp.GradScaler(device.type, enabled=use_amp)
+    scaler_d = torch.amp.GradScaler(device.type, enabled=use_amp)
+
+    losses = {'d_loss': [], 'g_loss': []}
+    start_epoch, images_seen = 0, 0
+    if config.resume_from:
+        start_epoch, images_seen, losses = load_checkpoint(
             config.resume_from, generator, discriminator,
-            g_optimizer, d_optimizer, g_ema
+            g_optimizer, d_optimizer, g_ema, device
         )
         print(f"Resumed from epoch {start_epoch}")
-    
-    fixed_z = torch.randn(config.num_save_images, config.latent_dim, device=device)
-    
-    global_step = 0
-    
-    for epoch in range(start_epoch, config.num_epochs):
-        generator.train()
-        discriminator.train()
-        
-        epoch_d_loss = 0
-        epoch_g_loss = 0
-        
-        pbar = tqdm(dataloader, desc=f'Epoch {epoch+1}/{config.num_epochs}')
-        
-        for batch_idx, real_imgs in enumerate(pbar):
+
+    # Own random stream, so the preview grid uses the same latents after a resume
+    fixed_z = torch.randn(
+        config.num_save_images, config.latent_dim,
+        generator=torch.Generator().manual_seed(config.seed)
+    ).to(device)
+
+    def save_samples(epoch):
+        g_ema.apply_shadow()
+        net = unwrap(generator)
+        with torch.no_grad():
+            fakes = torch.cat([net(z) for z in fixed_z.split(16)])
+        g_ema.restore()
+        path = os.path.join(config.output_dir, f'samples_epoch_{epoch:04d}.png')
+        save_image(make_grid((fakes + 1) / 2, nrow=8), path)
+
+    def out_of_time():
+        return config.max_minutes > 0 and time.time() - started > config.max_minutes * 60
+
+    global_step = start_epoch * len(dataloader)
+    epoch, stop = start_epoch, False
+
+    while epoch < config.num_epochs and not stop:
+        totals, steps = {'d': 0.0, 'g': 0.0}, 0
+
+        for real_imgs in dataloader:
             real_imgs = real_imgs.to(device)
             batch_size = real_imgs.size(0)
-            
-            # Train Discriminator
-            d_optimizer.zero_grad()
-            
-            real_imgs.requires_grad = True
-            
-            with autocast(enabled=config.use_amp):
+
+            # --- Discriminator ---
+            discriminator.requires_grad_(True)
+            d_optimizer.zero_grad(set_to_none=True)
+            z = torch.randn(batch_size, config.latent_dim, device=device)
+            with torch.autocast(device.type, enabled=use_amp):
+                with torch.no_grad():
+                    fake_imgs = generator(z)
                 real_pred = discriminator(real_imgs)
-                d_loss_real = nn.functional.softplus(-real_pred).mean()
-            
-            z = torch.randn(batch_size, config.latent_dim, device=device)
-            with torch.no_grad():
-                fake_imgs = generator(z)
-            
-            with autocast(enabled=config.use_amp):
-                fake_pred = discriminator(fake_imgs.detach())
-                d_loss_fake = nn.functional.softplus(fake_pred).mean()
-                d_loss = d_loss_real + d_loss_fake
-            
-            if config.use_amp:
-                scaler_d.scale(d_loss).backward(retain_graph=True)
-            else:
-                d_loss.backward(retain_graph=True)
-            
-            r1_loss = 0
-            if global_step % config.lazy_reg_interval == 0:
-                # Compute R1 in FP32 to prevent NaN scaling issues in Mixed Precision
-                real_imgs.requires_grad = True
-                with autocast(enabled=False):
-                    real_pred_fp32 = discriminator(real_imgs.float())
-                    r1_penalty = r1_regularization(real_pred_fp32, real_imgs.float())
-                
-                r1_loss = config.r1_gamma / 2 * r1_penalty * config.lazy_reg_interval
-                
-                if config.use_amp:
-                    scaler_d.scale(r1_loss).backward()
-                else:
-                    r1_loss.backward()
-            
-            if config.use_amp:
-                scaler_d.step(d_optimizer)
-                scaler_d.update()
-            else:
-                d_optimizer.step()
-            
-            # Train Generator
-            g_optimizer.zero_grad()
-            
-            z = torch.randn(batch_size, config.latent_dim, device=device)
-            
-            with autocast(enabled=config.use_amp):
-                fake_imgs = generator(z)
                 fake_pred = discriminator(fake_imgs)
-                g_loss = nn.functional.softplus(-fake_pred).mean()
-            
-            if config.use_amp:
-                scaler_g.scale(g_loss).backward()
-                scaler_g.step(g_optimizer)
-                scaler_g.update()
-            else:
-                g_loss.backward()
-                g_optimizer.step()
-            
+                d_loss = (nn.functional.softplus(-real_pred).mean()
+                          + nn.functional.softplus(fake_pred).mean())
+            scaler_d.scale(d_loss).backward()
+
+            if global_step % config.lazy_reg_interval == 0:
+                # Full precision: the penalty overflows easily in half precision
+                real_r1 = real_imgs.detach().float().requires_grad_(True)
+                penalty = r1_regularization(discriminator(real_r1), real_r1)
+                r1_loss = config.r1_gamma / 2 * penalty * config.lazy_reg_interval
+                scaler_d.scale(r1_loss).backward()
+
+            scaler_d.step(d_optimizer)
+            scaler_d.update()
+
+            # --- Generator (discriminator frozen, which saves a lot of work) ---
+            discriminator.requires_grad_(False)
+            g_optimizer.zero_grad(set_to_none=True)
+            z = torch.randn(batch_size, config.latent_dim, device=device)
+            with torch.autocast(device.type, enabled=use_amp):
+                g_loss = nn.functional.softplus(-discriminator(generator(z))).mean()
+            scaler_g.scale(g_loss).backward()
+            scaler_g.step(g_optimizer)
+            scaler_g.update()
             g_ema.update()
-            
-            epoch_d_loss += d_loss.item()
-            epoch_g_loss += g_loss.item()
-            
-            pbar.set_postfix({
-                'D_loss': f'{d_loss.item():.4f}',
-                'G_loss': f'{g_loss.item():.4f}',
-                'D_real': f'{real_pred.mean().item():.4f}',
-                'D_fake': f'{fake_pred.mean().item():.4f}'
-            })
-            
+
+            d_value, g_value = d_loss.item(), g_loss.item()
+            if not np.isfinite(d_value + g_value):
+                raise RuntimeError(f"Training diverged at step {global_step}")
+            totals['d'] += d_value
+            totals['g'] += g_value
+            steps += 1
             global_step += 1
-        
-        avg_d_loss = epoch_d_loss / len(dataloader)
-        avg_g_loss = epoch_g_loss / len(dataloader)
-        
-        losses['d_loss'].append(avg_d_loss)
-        losses['g_loss'].append(avg_g_loss)
-        
-        print(f"Epoch {epoch+1} - D_loss: {avg_d_loss:.4f}, G_loss: {avg_g_loss:.4f}")
-        
-        if (epoch + 1) % config.save_interval == 0:
-            generator.eval()
-            with torch.no_grad():
-                g_ema.apply_shadow()
-                fake_imgs = generator(fixed_z)
-                g_ema.restore()
-                
-                fake_imgs = (fake_imgs + 1) / 2
-                
-                grid = make_grid(fake_imgs, nrow=8, normalize=False)
-                save_path = os.path.join(config.output_dir, f'samples_epoch_{epoch+1}.png')
-                save_image(grid, save_path)
-                print(f"Samples saved: {save_path}")
-            
-            generator.train()
-        
-        if (epoch + 1) % config.checkpoint_interval == 0:
-            save_checkpoint(epoch + 1, generator, discriminator, 
-                          g_optimizer, d_optimizer, g_ema, losses, config)
-    
-    save_checkpoint(config.num_epochs, generator, discriminator,
-                   g_optimizer, d_optimizer, g_ema, losses, config)
-    
-    plt.figure(figsize=(10, 5))
-    plt.plot(losses['d_loss'], label='Discriminator Loss')
-    plt.plot(losses['g_loss'], label='Generator Loss')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.legend()
-    plt.title('Training Losses')
-    plt.savefig(os.path.join(config.output_dir, 'training_losses.png'))
-    plt.close()
-    
+            images_seen += batch_size
+
+            if out_of_time():
+                stop = True
+                break
+
+        epoch += 1
+        losses['d_loss'].append(totals['d'] / steps)
+        losses['g_loss'].append(totals['g'] / steps)
+        print(f"Epoch {epoch}/{config.num_epochs} | D {losses['d_loss'][-1]:.4f} | "
+              f"G {losses['g_loss'][-1]:.4f} | {images_seen:,} images | "
+              f"{(time.time() - started) / 60:.1f} min", flush=True)
+
+        if epoch % config.save_interval == 0:
+            save_samples(epoch)
+        if epoch % config.checkpoint_interval == 0:
+            save_checkpoint(os.path.join(config.checkpoint_dir, 'latest.pt'),
+                            epoch, images_seen, generator, discriminator,
+                            g_optimizer, d_optimizer, g_ema, losses, config)
+
+    save_samples(epoch)
+    save_checkpoint(os.path.join(config.checkpoint_dir, 'latest.pt'),
+                    epoch, images_seen, generator, discriminator,
+                    g_optimizer, d_optimizer, g_ema, losses, config)
+    export_generator(os.path.join(config.checkpoint_dir, 'generator_ema.pt'),
+                     generator, g_ema, epoch, images_seen, config)
+    plot_losses(losses, os.path.join(config.output_dir, 'training_losses.png'))
+    with open(os.path.join(config.output_dir, 'training_log.json'), 'w') as f:
+        json.dump({'epochs': epoch, 'images_seen': images_seen,
+                   'dataset_size': len(dataset),
+                   'minutes_this_run': round((time.time() - started) / 60, 1),
+                   'losses': losses, 'config': asdict(config)}, f, indent=2)
     print("Training completed!")
 
 
+def parse_args(argv=None):
+    """Every Config field is available as a --flag"""
+    parser = argparse.ArgumentParser(description='Train a style-based GAN')
+    for f in fields(Config):
+        flag = '--' + f.name.replace('_', '-')
+        if isinstance(f.default, bool):
+            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default)
+        else:
+            kind = str if f.default is None else type(f.default)
+            parser.add_argument(flag, type=kind, default=f.default)
+    return Config(**vars(parser.parse_args(argv)))
+
+
 if __name__ == '__main__':
-    train()
+    train(parse_args())

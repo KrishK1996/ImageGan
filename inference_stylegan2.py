@@ -1,103 +1,65 @@
 """
-StyleGAN2 Inference Script
-Generate high-quality images from trained model
+Inference script
+Generate images and latent interpolations from a trained model
 """
 
 import torch
-import torch.nn as nn
 from torchvision.utils import save_image, make_grid
 import numpy as np
-from pathlib import Path
 import argparse
 import os
-import sys
 
-# Import generator architecture
-sys.path.append(os.path.dirname(__file__))
-from train_stylegan2 import Generator, EMA
+from train_stylegan2 import load_generator
 
 
 class ImageGenerator:
-    """Wrapper for generating images with trained StyleGAN2"""
+    """Wrapper for generating images with a trained generator"""
     
-    def __init__(self, checkpoint_path, device='cuda'):
+    def __init__(self, checkpoint_path, device='cuda', truncation=1.0):
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
         print(f"Using device: {self.device}")
-        
-        # Load checkpoint
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
-        config = checkpoint['config']
-        
-        # Initialize generator
-        self.generator = Generator(
-            latent_dim=config.get('latent_dim', 512),
-            image_size=config.get('image_size', 128),
-            channels=config.get('num_channels', 3)
-        ).to(self.device)
-        
-        # Load EMA weights (better quality)
-        if 'g_ema_shadow' in checkpoint:
-            print("Loading EMA generator weights...")
-            ema = EMA(self.generator)
-            ema.shadow = checkpoint['g_ema_shadow']
-            ema.apply_shadow()
-        else:
-            print("Loading regular generator weights...")
-            self.generator.load_state_dict(checkpoint['generator'])
-        
-        self.generator.eval()
-        self.latent_dim = config.get('latent_dim', 512)
-        
+        self.generator, checkpoint = load_generator(checkpoint_path, self.device)
+        self.latent_dim = checkpoint['config']['latent_dim']
+        self.truncation = truncation
+        # Own random stream, so loading a model never changes the global seed
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            self.w_mean = self.generator.mean_w()
         print(f"Model loaded from epoch {checkpoint['epoch']}")
-    
+
+    def _run(self, z, batch_size=32):
+        """Run the generator in batches and return images in [0, 1]"""
+        with torch.no_grad():
+            images = torch.cat([self.generator(part, self.truncation, self.w_mean)
+                                for part in z.split(batch_size)])
+        return (images + 1) / 2
+
     def generate_random(self, num_images=64, seed=None):
         """Generate random images"""
         if seed is not None:
             torch.manual_seed(seed)
             np.random.seed(seed)
         
-        with torch.no_grad():
-            z = torch.randn(num_images, self.latent_dim, device=self.device)
-            images = self.generator(z)
-            # Denormalize from [-1, 1] to [0, 1]
-            images = (images + 1) / 2
-        
-        return images
+        return self._run(torch.randn(num_images, self.latent_dim, device=self.device))
     
     def generate_from_latent(self, latent_vectors):
         """Generate images from specific latent vectors"""
-        with torch.no_grad():
-            if not isinstance(latent_vectors, torch.Tensor):
-                latent_vectors = torch.tensor(latent_vectors, dtype=torch.float32)
-            
-            latent_vectors = latent_vectors.to(self.device)
-            images = self.generator(latent_vectors)
-            images = (images + 1) / 2
-        
-        return images
-    
+        latent_vectors = torch.as_tensor(latent_vectors, dtype=torch.float32)
+        return self._run(latent_vectors.to(self.device))
+
     def interpolate(self, num_steps=10, num_interpolations=5, seed=None):
         """Generate interpolations between random latent vectors"""
         if seed is not None:
             torch.manual_seed(seed)
         
-        all_images = []
-        
-        with torch.no_grad():
-            for _ in range(num_interpolations):
-                # Sample two random latent vectors
-                z1 = torch.randn(1, self.latent_dim, device=self.device)
-                z2 = torch.randn(1, self.latent_dim, device=self.device)
-                
-                # Interpolate
-                for alpha in np.linspace(0, 1, num_steps):
-                    z_interp = (1 - alpha) * z1 + alpha * z2
-                    img = self.generator(z_interp)
-                    img = (img + 1) / 2
-                    all_images.append(img)
-        
-        return torch.cat(all_images, dim=0)
-    
+        latents = []
+        for _ in range(num_interpolations):
+            z1 = torch.randn(1, self.latent_dim, device=self.device)
+            z2 = torch.randn(1, self.latent_dim, device=self.device)
+            for alpha in np.linspace(0, 1, num_steps):
+                latents.append((1 - float(alpha)) * z1 + float(alpha) * z2)
+        return self._run(torch.cat(latents))
+
     def save_images(self, images, output_path, nrow=8):
         """Save images as a grid"""
         grid = make_grid(images, nrow=nrow, normalize=False, padding=2)
@@ -116,7 +78,7 @@ class ImageGenerator:
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Generate images with trained StyleGAN2')
+    parser = argparse.ArgumentParser(description='Generate images with a trained generator')
     parser.add_argument('--checkpoint', type=str, required=True,
                        help='Path to checkpoint file')
     parser.add_argument('--output', type=str, default='generated_samples',
@@ -133,13 +95,16 @@ def main():
     parser.add_argument('--device', type=str, default='cuda',
                        help='Device to use (cuda/cpu)')
     
+    parser.add_argument('--truncation', type=float, default=0.8,
+                       help='1.0 = most varied, lower = cleaner but more alike')
+    
     args = parser.parse_args()
     
     # Create output directory
     os.makedirs(args.output, exist_ok=True)
     
     # Initialize generator
-    gen = ImageGenerator(args.checkpoint, device=args.device)
+    gen = ImageGenerator(args.checkpoint, device=args.device, truncation=args.truncation)
     
     # Generate random images
     if args.mode in ['random', 'both']:
@@ -173,29 +138,4 @@ def main():
 
 
 if __name__ == '__main__':
-    # Example usage without command line args (for Colab)
-    if 'ipykernel' in sys.modules:
-        # Running in Jupyter/Colab
-        checkpoint_path = "/content/drive/MyDrive/StyleGAN2_Checkpoints/checkpoint_epoch_100.pt"
-        output_dir = "/content/drive/MyDrive/StyleGAN2_Output/inference_results"
-        
-        if os.path.exists(checkpoint_path):
-            gen = ImageGenerator(checkpoint_path)
-            
-            # Generate random samples
-            print("Generating random samples...")
-            images = gen.generate_random(num_images=64, seed=42)
-            gen.save_images(images, os.path.join(output_dir, 'random_grid.png'))
-            
-            # Generate interpolations
-            print("Generating interpolations...")
-            interp_images = gen.interpolate(num_steps=10, num_interpolations=5)
-            gen.save_images(interp_images, os.path.join(output_dir, 'interpolation_grid.png'), nrow=10)
-            
-            print("Done! Check output directory.")
-        else:
-            print(f"Checkpoint not found: {checkpoint_path}")
-            print("Please update the path or run training first.")
-    else:
-        # Running from command line
-        main()
+    main()

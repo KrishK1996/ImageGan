@@ -1,6 +1,6 @@
 """
 Local Inference Demo - For Laptop Testing
-Generate images using trained StyleGAN2 model on local machine (CPU/NPU)
+Generate images using trained StyleGAN2 model on local machine (CPU)
 """
 
 import torch
@@ -8,10 +8,9 @@ import numpy as np
 from PIL import Image
 import os
 import argparse
-from pathlib import Path
 
 # Import generator from training script
-from train_stylegan2 import Generator, EMA
+from train_stylegan2 import load_generator
 
 
 def load_model(checkpoint_path, device='cpu'):
@@ -19,30 +18,9 @@ def load_model(checkpoint_path, device='cpu'):
     print(f"Loading model from: {checkpoint_path}")
     print(f"Using device: {device}")
     
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    config = checkpoint['config']
-    
-    # Initialize generator
-    generator = Generator(
-        latent_dim=config.get('latent_dim', 512),
-        image_size=config.get('image_size', 128),
-        channels=config.get('num_channels', 3)
-    ).to(device)
-    
-    # Load EMA weights if available (better quality)
-    if 'g_ema_shadow' in checkpoint:
-        print("Loading EMA weights (higher quality)")
-        ema = EMA(generator)
-        ema.shadow = checkpoint['g_ema_shadow']
-        ema.apply_shadow()
-    else:
-        print("Loading regular weights")
-        generator.load_state_dict(checkpoint['generator'])
-    
-    generator.eval()
-    
+    generator, checkpoint = load_generator(checkpoint_path, device)
     print(f"Model loaded successfully (epoch {checkpoint['epoch']})")
-    return generator, config
+    return generator, checkpoint['config']
 
 
 def generate_images(generator, num_images=16, latent_dim=512, device='cpu', seed=None):
@@ -101,8 +79,8 @@ def save_individual(images, output_dir, prefix='img'):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Generate images with StyleGAN2 (local CPU/NPU)')
-    parser.add_argument('--checkpoint', type=str, required=True,
+    parser = argparse.ArgumentParser(description='Generate images with StyleGAN2 (local CPU)')
+    parser.add_argument('--checkpoint', type=str, default='models/generator_ema.pt',
                        help='Path to checkpoint file')
     parser.add_argument('--output_dir', type=str, default='local_generated',
                        help='Output directory for images')
@@ -156,32 +134,9 @@ def main():
         individual_dir = os.path.join(args.output_dir, 'individual')
         save_individual(images, individual_dir)
     
-    print("\n✓ Generation complete!")
+    print("\nGeneration complete!")
     print(f"Check output at: {os.path.abspath(args.output_dir)}")
 
 
 if __name__ == '__main__':
-    # If running without arguments (e.g., in IDE)
-    import sys
-    
-    if len(sys.argv) == 1:
-        print("=" * 60)
-        print("StyleGAN2 Local Inference Demo")
-        print("=" * 60)
-        print("\nUsage:")
-        print("  python local_inference.py --checkpoint <path> [options]")
-        print("\nOptions:")
-        print("  --checkpoint PATH      Path to trained model checkpoint (required)")
-        print("  --output_dir DIR       Output directory (default: local_generated)")
-        print("  --num_images N         Number of images (default: 16)")
-        print("  --seed N               Random seed (default: 42)")
-        print("  --device cpu|cuda      Device to use (default: cpu)")
-        print("  --save_individual      Save images separately")
-        print("\nExample:")
-        print("  python local_inference.py \\")
-        print("      --checkpoint model.pt \\")
-        print("      --num_images 25 \\")
-        print("      --save_individual")
-        print("=" * 60)
-    else:
-        main()
+    main()
